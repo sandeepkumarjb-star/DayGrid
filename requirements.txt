@@ -1,0 +1,7 @@
+streamlit
+fyers-apiv3
+pandas
+plotly
+requests
+python-dotenv
+bcrypt
