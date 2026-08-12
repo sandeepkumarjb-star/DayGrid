@@ -1,67 +1,46 @@
 import os
 import requests
-from dotenv import load_dotenv
-
-load_dotenv()
-
-TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
-TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
+import streamlit.components.v1 as components
 
 
-def send_telegram_alert(message: str) -> bool:
-    """Send an alert message via Telegram Bot API."""
-    if (
-        not TELEGRAM_BOT_TOKEN
-        or TELEGRAM_BOT_TOKEN == "YOUR_TELEGRAM_BOT_TOKEN"
-    ):
-        print("[Telegram Alert Skipped]: Token not configured.")
-        return False
+def send_telegram_alert(symbol: str, strategy: str, signal: str, entry_price: str, stop_loss: str, reason: str):
+    """Sends an instant formatted alert message to your Telegram channel/chat."""
+    token = os.getenv("TELEGRAM_BOT_TOKEN")
+    chat_id = os.getenv("TELEGRAM_CHAT_ID")
 
-    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    if not token or not chat_id:
+        return
+
+    emoji = "🚀" if "BUY" in signal else "🔻"
+
+    message = (
+        f"{emoji} <b>BREAKOUT ALERT DETECTED!</b>\n\n"
+        f"<b>Symbol:</b> {symbol}\n"
+        f"<b>Strategy:</b> {strategy}\n"
+        f"<b>Signal:</b> {signal}\n"
+        f"<b>Entry Price:</b> {entry_price}\n"
+        f"<b>Stop Loss:</b> {stop_loss}\n\n"
+        f"💡 <i>{reason}</i>"
+    )
+
+    url = f"https://api.telegram.org/bot{token}/sendMessage"
     payload = {
-        "chat_id": TELEGRAM_CHAT_ID,
+        "chat_id": chat_id,
         "text": message,
-        "parse_mode": "Markdown",
+        "parse_mode": "HTML"
     }
 
     try:
-        response = requests.post(url, json=payload, timeout=5)
-        if response.status_code == 200:
-            print("[Telegram Alert]: Sent successfully!")
-            return True
-        else:
-            print(f"[Telegram Alert Failed]: HTTP {response.status_code}")
-            return False
+        requests.post(url, json=payload, timeout=5)
     except Exception as e:
-        print(f"[Telegram Alert Error]: {e}")
-        return False
+        print(f"Failed to send Telegram alert: {e}")
 
 
-def format_signal_message(row: dict) -> str:
-    """Format a single signal into a clean markdown message for Telegram."""
-    direction_emoji = "🟢 BUY" if "BUY" in row.get("signal", "") else "🔴 SELL"
-    message = (
-        f"🚨 *DayGrid Strategy Alert* 🚨\n\n"
-        f"*Symbol:* `{row['symbol']}`\n"
-        f"*Signal:* {direction_emoji}\n"
-        f"*Open:* {row['open']}\n"
-        f"*High:* {row['high']}\n"
-        f"*Low:* {row['low']}\n"
-        f"*Gap:* {row['gap_pct']}%\n"
-    )
-    return message
-
-
-if __name__ == "__main__":
-    # Test message formatter
-    sample_signal = {
-        "symbol": "NSE:RELIANCE-EQ",
-        "signal": "BUY (Open=Low)",
-        "open": 2500.0,
-        "high": 2540.0,
-        "low": 2500.0,
-        "gap_pct": 0.5,
-    }
-    print("Sample Formatted Telegram Message:\n")
-    print(format_signal_message(sample_signal))
-    send_telegram_alert(format_signal_message(sample_signal))
+def play_alert_sound():
+    """Plays an audio chime directly in the browser via HTML5 Audio."""
+    sound_html = """
+        <audio autoplay style="display:none;">
+            <source src="https://assets.mixkit.co/active_storage/sfx/2869/2869-preview.mp3" type="audio/mpeg">
+        </audio>
+    """
+    components.html(sound_html, height=0, width=0)

@@ -1,336 +1,446 @@
 import os
-import sqlite3
-import bcrypt
-import pandas as pd
-import plotly.express as px
 import streamlit as st
-from dotenv import load_dotenv
+import streamlit.components.v1 as components
+import pandas as pd
+from dotenv import load_dotenv, set_key
+from streamlit_autorefresh import st_autorefresh
 
-# Load environment variables
-load_dotenv()
+from fyers_apiv3 import fyersModel
+from fyers_handler import fetch_symbol_1m_data
+from strategy import evaluate_strategy_1_gap_breakout, evaluate_strategy_2_33ema_channel
+from ai_analyst import fetch_stock_day_summary, analyze_stock_with_ai, transcribe_audio_with_whisper, \
+    generate_audio_speech
+from telegram_alert import send_telegram_alert, play_alert_sound
 
-# ==========================================
-# 1. STREAMLIT CONFIG & PAGE SETUP
-# ==========================================
-st.set_page_config(
-    page_title="DayGrid - Intraday Trading Dashboard",
-    page_icon="📈",
-    layout="wide",
-    initial_sidebar_state="expanded"
+DOTENV_PATH = ".env"
+load_dotenv(DOTENV_PATH)
+
+st.set_page_config(page_title="DayGrid Intraday & AI Analytics", layout="wide")
+
+# -------------------------------------------------------------
+# CSS FIX: AGGRESSIVELY DISABLE ALL STREAMLIT DIMMING / OPACITY
+# -------------------------------------------------------------
+st.markdown(
+    """
+    <style>
+    /* Prevent overall page dimming during reruns */
+    .stApp, .stApp * {
+        opacity: 1 !important;
+        filter: none !important;
+        transition: none !important;
+    }
+
+    /* Target Streamlit's specific 'running' stale elements */
+    [data-st-mode="running"], 
+    [data-testid="stAppViewContainer"],
+    .stMainBlockContainer,
+    div[data-testid="stVerticalBlock"] {
+        opacity: 1 !important;
+        filter: none !important;
+    }
+
+    /* Target audio, widget, and card containers specifically */
+    div[data-baseweb="card"], 
+    .element-container, 
+    .stAudio {
+        opacity: 1 !important;
+        filter: none !important;
+    }
+    </style>
+    """,
+    unsafe_allow_html=True
 )
 
-# ==========================================
-# 2. DATABASE SETUP & AUTHENTICATION
-# ==========================================
-DB_PATH = "daygrid.db"
+# Initialize Session State Variables
+if "sent_alerts" not in st.session_state:
+    st.session_state["sent_alerts"] = set()
+if "ai_analysis_result" not in st.session_state:
+    st.session_state["ai_analysis_result"] = None
+if "ai_summary_metrics" not in st.session_state:
+    st.session_state["ai_summary_metrics"] = None
+if "last_processed_audio" not in st.session_state:
+    st.session_state["last_processed_audio"] = None
+if "current_user_query" not in st.session_state:
+    st.session_state[
+        "current_user_query"] = "Summarize gap status, Strat 1 bounds, Strat 2 channel alignment, key levels, and actionable trigger."
 
+# -------------------------------------------------------------
+# SIDEBAR: FYERS AUTHENTICATION & GLOBAL CONTROLS
+# -------------------------------------------------------------
+with st.sidebar:
+    st.title("🔑 Control Panel")
+    st.divider()
 
-def init_db():
-    """Initialize SQLite database for user auth and trade journal."""
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    # Users table
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS users (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            username TEXT UNIQUE NOT NULL,
-            password TEXT NOT NULL
-        )
-    """)
-    # Trade Journal table
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS trade_journal (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
-            symbol TEXT NOT NULL,
-            strategy TEXT NOT NULL,
-            side TEXT NOT NULL,
-            qty INTEGER NOT NULL,
-            entry_price REAL,
-            status TEXT NOT NULL
-        )
-    """)
-    conn.commit()
-    conn.close()
+    st.subheader("1. Fyers Authentication")
 
+    client_id = os.getenv("FYERS_CLIENT_ID")
+    secret_key = os.getenv("FYERS_SECRET_KEY")
+    redirect_uri = os.getenv("FYERS_REDIRECT_URI")
+    current_access_token = os.getenv("FYERS_ACCESS_TOKEN")
 
-init_db()
+    if not client_id or not secret_key or not redirect_uri:
+        st.error("Missing credentials in .env file! Check CLIENT_ID, SECRET_KEY, and REDIRECT_URI.")
+    else:
+        try:
+            session = fyersModel.SessionModel(
+                client_id=client_id,
+                secret_key=secret_key,
+                redirect_uri=redirect_uri,
+                response_type="code",
+                grant_type="authorization_code"
+            )
+            login_url = session.generate_authcode()
 
-# Session State Initialization
-if "authenticated" not in st.session_state:
-    st.session_state["authenticated"] = False
-if "username" not in st.session_state:
-    st.session_state["username"] = ""
+            st.markdown(
+                f'<a href="{login_url}" target="_blank" style="display: inline-block; width: 100%; text-align: center; padding: 10px; background-color: #ff4b4b; color: white; text-decoration: none; border-radius: 8px; font-weight: bold; margin-bottom: 10px;">🔗 Click Here to Login to Fyers</a>',
+                unsafe_allow_html=True
+            )
+        except Exception as e:
+            st.error(f"Error generating login URL: {e}")
 
+    auth_code_input = st.text_input("Step 2: Paste Auth Code Here:", type="password",
+                                    help="Paste the auth_code parameter from the redirected URL.")
 
-def login_user(username, password):
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute("SELECT password FROM users WHERE username = ?", (username,))
-    record = cursor.fetchone()
-    conn.close()
-    if record and bcrypt.checkpw(password.encode('utf-8'), record[0]):
-        return True
-    return False
+    if st.button("🚀 Step 3: Generate Token", use_container_width=True):
+        if not auth_code_input.strip():
+            st.warning("Please paste the auth code first.")
+        else:
+            try:
+                session = fyersModel.SessionModel(
+                    client_id=client_id,
+                    secret_key=secret_key,
+                    redirect_uri=redirect_uri,
+                    response_type="code",
+                    grant_type="authorization_code"
+                )
+                session.set_token(auth_code_input.strip())
+                response = session.generate_token()
 
-
-def register_user(username, password):
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    hashed = bcrypt.hashpw(password.encode('utf-8'), bcrypt.gensalt())
-    try:
-        cursor.execute("INSERT INTO users (username, password) VALUES (?, ?)", (username, hashed))
-        conn.commit()
-        conn.close()
-        return True
-    except sqlite3.IntegrityError:
-        conn.close()
-        return False
-
-
-# ==========================================
-# 3. MOCK DATA & HELPER FUNCTIONS
-# ==========================================
-def get_mock_breakout_data():
-    """Generates sample data for Academic/Demo Mode."""
-    data = [
-        {"symbol": "NSE:RELIANCE-EQ", "open": 2450.00, "high": 2485.00, "low": 2450.00, "close": 2480.00,
-         "is_fno": True, "sector": "Energy & Metal"},
-        {"symbol": "NSE:TCS-EQ", "open": 3800.00, "high": 3800.00, "low": 3740.00, "close": 3755.00, "is_fno": True,
-         "sector": "IT & Tech"},
-        {"symbol": "NSE:HDFCBANK-EQ", "open": 1420.00, "high": 1445.00, "low": 1420.00, "close": 1440.00,
-         "is_fno": True, "sector": "Banking & Financials"},
-        {"symbol": "NSE:INFY-EQ", "open": 1500.00, "high": 1500.00, "low": 1475.00, "close": 1480.00, "is_fno": True,
-         "sector": "IT & Tech"},
-        {"symbol": "NSE:TATAMOTORS-EQ", "open": 980.00, "high": 1005.00, "low": 980.00, "close": 1000.00,
-         "is_fno": True, "sector": "Auto"},
-        {"symbol": "NSE:SUNPHARMA-EQ", "open": 1600.00, "high": 1600.00, "low": 1560.00, "close": 1570.00,
-         "is_fno": True, "sector": "Pharma"},
-        {"symbol": "NSE:MAPMYINDIA-EQ", "open": 2100.00, "high": 2180.00, "low": 2100.00, "close": 2165.00,
-         "is_fno": False, "sector": "IT & Tech"},
-        {"symbol": "NSE:ZYDUSWELL-EQ", "open": 2200.00, "high": 2200.00, "low": 2140.00, "close": 2150.00,
-         "is_fno": False, "sector": "FMCG"}
-    ]
-    df = pd.DataFrame(data)
-    # Tag Breakouts
-    df["breakout_type"] = "NONE"
-    df.loc[df["open"] == df["low"], "breakout_type"] = "OPEN_LOW"
-    df.loc[df["open"] == df["high"], "breakout_type"] = "OPEN_HIGH"
-
-    # Calculate percentage change from open
-    df["change_pct"] = ((df["close"] - df["open"]) / df["open"]) * 100
-    return df
-
-
-def execute_fyers_order(symbol, side, qty):
-    """Placeholder for FYERS API order placement logic."""
-    # When fully connected to Live Fyers, call: fyers.place_order(data=order_data)
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute(
-        "INSERT INTO trade_journal (symbol, strategy, side, qty, entry_price, status) VALUES (?, ?, ?, ?, ?, ?)",
-        (symbol, "5Min OH/OL", "BUY" if side == 1 else "SELL", qty, 0.0, "EXECUTED")
-    )
-    conn.commit()
-    conn.close()
-
-
-# ==========================================
-# 4. AUTHENTICATION UI GUARD
-# ==========================================
-if not st.session_state["authenticated"]:
-    st.title("🛡️ DayGrid Terminal Access")
-    tab_login, tab_signup = st.tabs(["🔐 Login", "📝 Register"])
-
-    with tab_login:
-        with st.form("login_form"):
-            user = st.text_input("Username")
-            pwd = st.text_input("Password", type="password")
-            btn_login = st.form_submit_button("Sign In")
-            if btn_login:
-                if login_user(user, pwd):
-                    st.session_state["authenticated"] = True
-                    st.session_state["username"] = user
-                    st.success(f"Welcome back, {user}!")
+                if isinstance(response, dict) and response.get("s") == "ok":
+                    new_token = response.get("access_token")
+                    set_key(DOTENV_PATH, "FYERS_ACCESS_TOKEN", new_token)
+                    st.success("✅ Token generated & saved to .env!")
                     st.rerun()
                 else:
-                    st.error("Invalid Username or Password.")
+                    st.error(f"Failed to generate token: {response}")
+            except Exception as e:
+                st.error(f"Authentication Error: {str(e)}")
 
-    with tab_signup:
-        with st.form("signup_form"):
-            new_user = st.text_input("Choose Username")
-            new_pwd = st.text_input("Choose Password", type="password")
-            btn_signup = st.form_submit_button("Create Account")
-            if btn_signup:
-                if register_user(new_user, new_pwd):
-                    st.success("Account created successfully! Proceed to Login.")
-                else:
-                    st.error("Username already exists.")
+    if current_access_token and client_id:
+        try:
+            fyers_test = fyersModel.FyersModel(client_id=client_id, token=current_access_token, is_async=False,
+                                               log_path="")
+            profile_response = fyers_test.get_profile()
+
+            if isinstance(profile_response, dict) and profile_response.get("s") == "ok":
+                user_name = profile_response.get("data", {}).get("name", "Connected User")
+                fy_id = profile_response.get("data", {}).get("fy_id", "")
+                st.success(f"🟢 Connected: **{user_name}** ({fy_id})")
+            else:
+                st.error("🔴 Token Expired / Invalid. Please Login again.")
+        except Exception:
+            st.error("🔴 Failed to verify connection with Fyers.")
+    else:
+        st.caption("🔴 Access Token Missing")
+
+    st.divider()
+
+    st.subheader("2. Scanner Settings")
+    auto_refresh = st.toggle("🔄 Auto-Scan (30s)", value=True)
+    enable_notifications = st.toggle("🔔 Audio & Telegram Alerts", value=True)
+
+    st.divider()
+    st.subheader("3. Execution Controls")
+    auto_trading_enabled = st.toggle("⚡ Auto-Trading (Execute Orders)", value=False)
+    order_qty = st.number_input("Default Order Quantity (Shares):", min_value=1, max_value=10000, value=10, step=1)
+
+    if auto_trading_enabled:
+        st.warning("⚠️ Auto-Trading ACTIVE: Signals will submit live orders to Fyers!")
+    else:
+        st.caption("🔒 Auto-Trading Disabled (Paper/Scanner Mode)")
+
+# -------------------------------------------------------------
+# MAIN APP HEADER & LIVE CLOCK
+# -------------------------------------------------------------
+st.title("⚡ DayGrid Intraday Trading & AI Stock Analytics Terminal")
+
+clock_html = """
+<!DOCTYPE html>
+<html>
+<head>
+    <style>
+        body { margin: 0; padding: 0; background-color: transparent; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+        .clock-card {
+            background: linear-gradient(135deg, #0e1117 0%, #1a1f2c 100%);
+            border: 1px solid #2d3748; border-left: 4px solid #ff4b4b;
+            padding: 10px 18px; border-radius: 10px;
+            display: flex; justify-content: space-between; align-items: center;
+            box-shadow: 0 4px 6px rgba(0,0,0,0.3); color: white;
+        }
+        .status-title { font-size: 11px; color: #a0aec0; text-transform: uppercase; letter-spacing: 1px; font-weight: 600; }
+        .status-badge { font-size: 14px; font-weight: bold; color: #00e676; margin-top: 2px; }
+        .clock-time { font-size: 20px; font-weight: 800; color: #ffffff; font-family: 'Courier New', Courier, monospace; }
+        .clock-date { font-size: 12px; color: #cbd5e0; font-weight: 500; }
+    </style>
+</head>
+<body>
+    <div class="clock-card">
+        <div>
+            <div class="status-title">Market Session Status</div>
+            <div class="status-badge">🟢 LIVE INTRADAY SESSION</div>
+        </div>
+        <div style="text-align: right;">
+            <div id="live-clock" class="clock-time">--:--:-- --</div>
+            <div id="live-date" class="clock-date">--------------------</div>
+        </div>
+    </div>
+    <script>
+        function updateClock() {
+            const now = new Date();
+            const timeOptions = { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: true, timeZone: 'Asia/Kolkata' };
+            const dateOptions = { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric', timeZone: 'Asia/Kolkata' };
+            document.getElementById('live-clock').innerText = now.toLocaleTimeString('en-IN', timeOptions);
+            document.getElementById('live-date').innerText = now.toLocaleDateString('en-IN', dateOptions);
+        }
+        setInterval(updateClock, 1000);
+        updateClock();
+    </script>
+</body>
+</html>
+"""
+
+components.html(clock_html, height=75)
+
+fyers_token = os.getenv("FYERS_ACCESS_TOKEN")
+client_id = os.getenv("FYERS_CLIENT_ID")
+
+if not fyers_token or not client_id:
+    st.info("👈 Please complete Fyers Login in the left sidebar panel to start scanning market data.")
     st.stop()
 
-# ==========================================
-# 5. MAIN APPLICATION (SIDEBAR & CONTROLS)
-# ==========================================
-st.sidebar.title(f"👤 {st.session_state['username']}")
-if st.sidebar.button("Logout"):
-    st.session_state["authenticated"] = False
-    st.session_state["username"] = ""
-    st.rerun()
+fyers = fyersModel.FyersModel(client_id=client_id, token=fyers_token, is_async=False, log_path="")
 
-st.sidebar.markdown("---")
-st.sidebar.header("⚙️ Data Settings")
+tab1, tab2 = st.tabs(["📡 Live Market Scanner", "🤖 AI Stock Analyst"])
 
-# Connection Mode Selection
-data_engine = st.sidebar.radio(
-    "Data Feed Engine:",
-    ["Demo / Academic Mode", "Live Fyers API"]
-)
+# -------------------------------------------------------------
+# TAB 1: LIVE MARKET SCANNER (REFRESH ISOLATED HERE)
+# -------------------------------------------------------------
+with tab1:
+    st.subheader("Live Strategy Scanner")
 
-if data_engine == "Live Fyers API":
-    access_token = st.sidebar.text_input("FYERS Access Token", type="password", help="Enter today's active OAuth token")
-    if not access_token:
-        st.sidebar.warning("🔑 Token required for live streaming.")
-    else:
-        st.sidebar.success("FYERS Feed Active")
-else:
-    st.sidebar.info("Running on simulated backtest engine.")
+    WATCHLIST = ["RELIANCE", "LT", "INFY", "TCS", "HDFCBANK", "ICICIBANK", "SBIN", "BHARTIARTL"]
 
-# ------------------------------------------
-# 🎯 UNIVERSE & SECTOR FILTERS
-# ------------------------------------------
-st.sidebar.markdown("---")
-st.sidebar.subheader("🎯 Universe Filters")
+    selected_strategy = st.radio(
+        "Select Strategy:",
+        options=["Strategy 1 (1-Min Gap Breakout)", "Strategy 2 (3-Min 33 EMA + VWAP + RSI)", "Run Both Strategies"],
+        horizontal=True
+    )
 
-segment_filter = st.sidebar.radio(
-    "Segment Type:",
-    ["All NSE Stocks", "F&O Stocks Only", "Non-F&O (Cash) Only"]
-)
+    # ⏱️ Refresh timer triggers ONLY inside Tab 1
+    if auto_refresh:
+        count = st_autorefresh(interval=30 * 1000, key="market_scanner_30s")
+        st.caption(f"⏱️ Auto-scanning active (Refresh count: {count})")
 
-sector_list = ["All", "Banking & Financials", "IT & Tech", "Auto", "Pharma", "FMCG", "Energy & Metal"]
-selected_sectors = st.sidebar.multiselect(
-    "Select Sectors:",
-    sector_list,
-    default=["All"]
-)
+    run_scan = st.button("🚀 Scan Live Market Now", use_container_width=True)
 
-# ------------------------------------------
-# 🤖 AUTOMATED TRADING SWITCHER
-# ------------------------------------------
-st.sidebar.markdown("---")
-st.sidebar.subheader("🤖 Algorithmic Execution")
+    if run_scan or auto_refresh:
+        signals = []
+        new_signal_detected = False
+        progress_bar = st.progress(0)
 
-auto_trade_enabled = st.sidebar.toggle("Enable Auto-Trading", value=False)
+        for idx, sym in enumerate(WATCHLIST):
+            df_1m, prev_close, err = fetch_symbol_1m_data(fyers, sym)
 
-if auto_trade_enabled:
-    st.sidebar.warning("⚠️ Live Execution Active!")
-    order_qty = st.sidebar.number_input("Order Quantity", min_value=1, value=10)
-    sl_pct = st.sidebar.number_input("Stop Loss (%)", min_value=0.1, value=1.0, step=0.1)
-    tp_pct = st.sidebar.number_input("Take Profit (%)", min_value=0.1, value=2.0, step=0.1)
-else:
-    st.sidebar.info("⏸️ Auto-Trading Disabled (Visual Alerts Only).")
+            if df_1m is not None and not df_1m.empty:
+                if selected_strategy in ["Strategy 1 (1-Min Gap Breakout)", "Run Both Strategies"]:
+                    s1_res = evaluate_strategy_1_gap_breakout(df_1m, prev_close)
+                    if s1_res["signal"] in ["BUY", "SELL"]:
+                        sig_dict = {
+                            "Symbol": sym,
+                            "Strategy": "1-Min Gap Breakout",
+                            "Signal": f"🟢 {s1_res['signal']}" if s1_res['signal'] == "BUY" else f"🔴 {s1_res['signal']}",
+                            "Entry Price": f"₹{s1_res['entry_price']:.2f}",
+                            "Stop Loss": f"₹{s1_res['stop_loss']:.2f}",
+                            "Reason": s1_res["reason"]
+                        }
+                        signals.append(sig_dict)
 
-# ==========================================
-# 6. DASHBOARD & TAB DATA PIPELINE
-# ==========================================
-st.title("⚡ DayGrid Intraday Screener")
-st.caption("5-Minute Open=High / Open=Low Breakout Terminal")
+                        alert_key = f"{sym}_S1_{s1_res['signal']}_{s1_res['entry_price']:.2f}"
+                        if alert_key not in st.session_state["sent_alerts"]:
+                            st.session_state["sent_alerts"].add(alert_key)
+                            new_signal_detected = True
 
-# Fetch raw data
-df_raw = get_mock_breakout_data()
+                            if auto_trading_enabled:
+                                try:
+                                    side_code = 1 if s1_res['signal'] == "BUY" else -1
+                                    order_data = {
+                                        "symbol": f"NSE:{sym}-EQ",
+                                        "qty": order_qty,
+                                        "type": 2,
+                                        "side": side_code,
+                                        "productType": "INTRADAY",
+                                        "limitPrice": 0,
+                                        "stopPrice": 0,
+                                        "validity": "DAY"
+                                    }
+                                    order_res = fyers.place_order(data=order_data)
+                                    st.toast(f"⚡ Live Order Placed for {sym}: {order_res}", icon="💸")
+                                except Exception as e:
+                                    st.error(f"Execution Error for {sym}: {e}")
 
-# Apply Segment Filter
-if segment_filter == "F&O Stocks Only":
-    df_filtered = df_raw[df_raw["is_fno"] == True]
-elif segment_filter == "Non-F&O (Cash) Only":
-    df_filtered = df_raw[df_raw["is_fno"] == False]
-else:
-    df_filtered = df_raw.copy()
+                            if enable_notifications:
+                                send_telegram_alert(
+                                    sym, "1-Min Gap Breakout", sig_dict["Signal"],
+                                    sig_dict["Entry Price"], sig_dict["Stop Loss"], sig_dict["Reason"]
+                                )
 
-# Apply Sector Filter
-if "All" not in selected_sectors and len(selected_sectors) > 0:
-    df_filtered = df_filtered[df_filtered["sector"].isin(selected_sectors)]
+                if selected_strategy in ["Strategy 2 (3-Min 33 EMA + VWAP + RSI)", "Run Both Strategies"]:
+                    s2_res = evaluate_strategy_2_33ema_channel(df_1m)
+                    if s2_res["signal"] in ["BUY", "SELL"]:
+                        sig_dict = {
+                            "Symbol": sym,
+                            "Strategy": "3-Min 33 EMA Channel",
+                            "Signal": f"🟢 {s2_res['signal']}" if s2_res['signal'] == "BUY" else f"🔴 {s2_res['signal']}",
+                            "Entry Price": f"₹{s2_res['entry_price']:.2f}",
+                            "Stop Loss": f"₹{s2_res['stop_loss']:.2f}",
+                            "Reason": s2_res["reason"]
+                        }
+                        signals.append(sig_dict)
 
-# Breakout DataFrames
-df_bullish = df_filtered[df_filtered["breakout_type"] == "OPEN_LOW"]
-df_bearish = df_filtered[df_filtered["breakout_type"] == "OPEN_HIGH"]
+                        alert_key = f"{sym}_S2_{s2_res['signal']}_{s2_res['entry_price']:.2f}"
+                        if alert_key not in st.session_state["sent_alerts"]:
+                            st.session_state["sent_alerts"].add(alert_key)
+                            new_signal_detected = True
 
-# MAIN TABS
-tab_bull, tab_bear, tab_all, tab_journal = st.tabs([
-    "🟢 Open=Low (Bullish)",
-    "🔴 Open=High (Bearish)",
-    "📊 Universe Scanner",
-    "📋 Positions & Journal"
-])
+                            if auto_trading_enabled:
+                                try:
+                                    side_code = 1 if s2_res['signal'] == "BUY" else -1
+                                    order_data = {
+                                        "symbol": f"NSE:{sym}-EQ",
+                                        "qty": order_qty,
+                                        "type": 2,
+                                        "side": side_code,
+                                        "productType": "INTRADAY",
+                                        "limitPrice": 0,
+                                        "stopPrice": 0,
+                                        "validity": "DAY"
+                                    }
+                                    order_res = fyers.place_order(data=order_data)
+                                    st.toast(f"⚡ Live Order Placed for {sym}: {order_res}", icon="💸")
+                                except Exception as e:
+                                    st.error(f"Execution Error for {sym}: {e}")
 
-# ------------------------------------------
-# TAB 1: BULLISH BREAKOUTS
-# ------------------------------------------
-with tab_bull:
-    st.subheader(f"🟢 Bullish Open=Low Breakouts ({len(df_bullish)})")
-    if not df_bullish.empty:
-        st.dataframe(
-            df_bullish[["symbol", "sector", "open", "high", "low", "close", "change_pct"]],
-            use_container_width=True
-        )
-        for _, row in df_bullish.iterrows():
-            if auto_trade_enabled and st.button(f"⚡ Auto-Trade BUY {row['symbol']}", key=f"buy_{row['symbol']}"):
-                execute_fyers_order(row["symbol"], 1, order_qty)
-                st.success(f"Order sent for {row['symbol']}")
-    else:
-        st.info("No Open=Low setups found matching the current filters.")
+                            if enable_notifications:
+                                send_telegram_alert(
+                                    sym, "3-Min 33 EMA Channel", sig_dict["Signal"],
+                                    sig_dict["Entry Price"], sig_dict["Stop Loss"], sig_dict["Reason"]
+                                )
 
-# ------------------------------------------
-# TAB 2: BEARISH BREAKOUTS
-# ------------------------------------------
-with tab_bear:
-    st.subheader(f"🔴 Bearish Open=High Breakouts ({len(df_bearish)})")
-    if not df_bearish.empty:
-        st.dataframe(
-            df_bearish[["symbol", "sector", "open", "high", "low", "close", "change_pct"]],
-            use_container_width=True
-        )
-        for _, row in df_bearish.iterrows():
-            if auto_trade_enabled and st.button(f"⚡ Auto-Trade SELL {row['symbol']}", key=f"sell_{row['symbol']}"):
-                execute_fyers_order(row["symbol"], -1, order_qty)
-                st.success(f"Order sent for {row['symbol']}")
-    else:
-        st.info("No Open=High setups found matching the current filters.")
+            progress_bar.progress((idx + 1) / len(WATCHLIST))
 
-# ------------------------------------------
-# TAB 3: ALL MARKET UNIVERSE
-# ------------------------------------------
-with tab_all:
-    st.subheader("📊 Filtered Market Overview")
-    st.dataframe(df_filtered, use_container_width=True)
+        progress_bar.empty()
 
-    # Sector Breakdown Chart
-    if not df_filtered.empty:
-        fig = px.pie(df_filtered, names="sector", title="Sector Allocation Breakdown")
-        st.plotly_chart(fig, use_container_width=True)
+        if new_signal_detected and enable_notifications:
+            play_alert_sound()
+            st.toast("🔔 New signal detected & sent to Telegram!", icon="⚡")
 
-# ------------------------------------------
-# TAB 4: POSITIONS & TRADING JOURNAL
-# ------------------------------------------
-with tab_journal:
-    st.header("📋 Live FYERS Sync & DayGrid Journal")
-
-    col_pos, col_journal = st.columns([1, 1])
-
-    with col_pos:
-        st.subheader("Active FYERS Positions")
-        if data_engine == "Live Fyers API":
-            # API query will replace this block when token is supplied
-            st.info("Connected to FYERS API. Fetching real-time open positions...")
+        if signals:
+            st.success(f"🎯 Found {len(signals)} Active Signal(s)!")
+            st.dataframe(pd.DataFrame(signals), use_container_width=True)
         else:
-            st.warning("Switch to 'Live Fyers API' mode to fetch live broker positions.")
+            st.info("⚪ No actionable breakout or breakdown signals triggered across the watchlist.")
 
-    with col_journal:
-        st.subheader("📓 Automated SQLite Trade Journal")
-        conn = sqlite3.connect(DB_PATH)
-        df_journal = pd.read_sql("SELECT * FROM trade_journal ORDER BY timestamp DESC", conn)
-        conn.close()
+# -------------------------------------------------------------
+# TAB 2: AI STOCK ANALYST
+# -------------------------------------------------------------
+with tab2:
+    st.subheader("🔍 Search & Analyze Any Stock")
 
-        if not df_journal.empty:
-            st.dataframe(df_journal, use_container_width=True)
+    col_sym, col_tts = st.columns([3, 1])
+    with col_sym:
+        def on_symbol_change():
+            st.session_state["ai_analysis_result"] = None
+            st.session_state["ai_summary_metrics"] = None
+
+
+        symbol_input = st.selectbox(
+            "Select Stock Symbol:",
+            WATCHLIST,
+            key="selected_ai_symbol",
+            on_change=on_symbol_change
+        )
+
+    with col_tts:
+        enable_tts = st.toggle("🔊 Read Analysis Aloud", value=True)
+
+    st.markdown("#### 🎙️ Voice Input & Query")
+    audio_input = st.audio_input("Record your question (Click mic to speak):")
+
+    trigger_auto_analyze = False
+
+    if audio_input is not None:
+        # Detect if this is a new recording
+        if audio_input != st.session_state["last_processed_audio"]:
+            with st.spinner("Transcribing your voice query using Whisper AI..."):
+                transcribed_text = transcribe_audio_with_whisper(audio_input)
+                st.session_state["current_user_query"] = transcribed_text
+                st.session_state["last_processed_audio"] = audio_input
+                st.session_state["ai_analysis_result"] = None
+                st.session_state["ai_summary_metrics"] = None
+                trigger_auto_analyze = True
+
+            st.success(f"🎙️ Transcribed: **\"{transcribed_text}\"**")
+
+    user_query = st.text_input("Ask AI Analyst:", value=st.session_state["current_user_query"], key="ai_text_input_box")
+
+    manual_analyze_click = st.button("🔎 Fetch Data & Analyze", use_container_width=True)
+
+    # Trigger analysis if button clicked OR if a new voice recording came in
+    if manual_analyze_click or trigger_auto_analyze:
+        query_to_send = user_query if manual_analyze_click else st.session_state["current_user_query"]
+
+        with st.spinner(f"Fetching live candles for {symbol_input} and computing indicators..."):
+            summary, err = fetch_stock_day_summary(fyers, symbol_input)
+
+        if err:
+            st.error(err)
+            st.session_state["ai_analysis_result"] = None
+            st.session_state["ai_summary_metrics"] = None
         else:
-            st.write("No trades logged in the session database yet.")
+            with st.spinner(f"Generating AI assessment for {symbol_input}..."):
+                ai_response = analyze_stock_with_ai(summary, query_to_send)
+                st.session_state["ai_summary_metrics"] = summary
+                st.session_state["ai_analysis_result"] = ai_response
+
+    # Display Assessment & Audio Narration
+    if st.session_state["ai_summary_metrics"] and st.session_state["ai_analysis_result"]:
+        summary = st.session_state["ai_summary_metrics"]
+        ai_response = st.session_state["ai_analysis_result"]
+
+        st.divider()
+        c1, c2 = st.columns(2)
+        with c1:
+            st.markdown("#### ⚡ Strategy 1: Open & Gap")
+            st.metric("Open Price", f"₹{summary['open_price']:.2f}")
+            st.metric("Prev Close", f"₹{summary['prev_close']:.2f}", delta=f"{summary['gap_pct']:+.2f}%")
+            st.write(
+                f"**Candle 1:** {summary['candle_1m']['type']} (H: ₹{summary['candle_1m']['high']:.2f} | L: ₹{summary['candle_1m']['low']:.2f})")
+
+        with c2:
+            st.markdown("#### 📊 Strategy 2: 33 EMA & VWAP")
+            s2 = summary.get('strat2', {})
+            st.write(f"**3-Min Close:** ₹{s2.get('latest_close', 0):.2f}")
+            st.write(f"**33 EMA Channel:** High ₹{s2.get('ema_33_high', 0):.2f} | Low ₹{s2.get('ema_33_low', 0):.2f}")
+            st.write(f"**VWAP:** ₹{s2.get('vwap', 0):.2f} | **RSI(33):** {s2.get('rsi_33', 0):.2f}")
+
+        st.divider()
+        st.markdown(f"### 🤖 Key Intraday Summary for {summary['symbol']}\n\n{ai_response}")
+
+        # Audio Playback (Strictly No Autoplay & No Loop)
+        if enable_tts:
+            with st.spinner("Generating audio narration..."):
+                audio_file_path = generate_audio_speech(ai_response)
+                if audio_file_path and os.path.exists(audio_file_path):
+                    st.audio(audio_file_path, format="audio/mp3", autoplay=False, loop=False)
+                else:
+                    st.warning("⚠️ Audio narration could not be generated.")
